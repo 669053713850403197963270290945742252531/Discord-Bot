@@ -9,6 +9,7 @@ compression of the bytecode stream.
 from __future__ import annotations
 
 import random
+from collections import deque
 from dataclasses import dataclass
 
 from .bytecode_compiler import BytecodeProgram
@@ -60,60 +61,90 @@ def _complexity(program: BytecodeProgram) -> int:
 
 
 def _pack_lz(source: bytes) -> bytes:
-    """Encode bytes with a small deterministic LZ format."""
+    """Encode bytes with the C3 LZ format using a bounded rolling index.
+
+    The previous implementation searched the entire 4 KiB history window for
+    every source position. This index keeps only positions in that window and
+    maps each five-byte prefix to its nearest previous occurrence. Because the
+    codec deliberately chooses the nearest match, this preserves its matching
+    policy while avoiding a quadratic scan on large VM images.
+    """
     header = b"C3" + len(source).to_bytes(4, "little")
     if not source:
         return header
 
     out = bytearray(header)
-    i = 0
+    source_length = len(source)
     window = 4096
-    while i < len(source):
-        best_len = 0
-        best_dist = 0
-        start = max(0, i - window)
-        # Favor the nearest matching occurrence; this keeps decoding simple and
-        # gives repeated VM records a useful compression ratio.
-        for pos in range(i - 1, start - 1, -1):
-            distance = i - pos
-            if distance <= 0 or distance > 65535:
-                continue
-            max_len = min(130, len(source) - i)
-            length = 0
-            while length < max_len and source[pos + (length % distance)] == source[i + length]:
-                length += 1
-            if length >= 5:
-                best_len = length
-                best_dist = distance
-                break
+    latest: dict[int, int] = {}
+    recent: deque[tuple[int, int]] = deque()
+    indexed_until = 0
 
-        if best_len:
-            out.append(0x80 | (best_len - 3))
-            out.extend(best_dist.to_bytes(2, "little"))
-            i += best_len
+    def prefix_key(position: int) -> int:
+        # Five bytes fit in a 40-bit integer and avoid allocating byte-slice
+        # keys for every indexed position.
+        return int.from_bytes(source[position:position + 5], "little")
+
+    def remember_until(end: int) -> None:
+        """Index every previously-consumed position up to ``end - 1``."""
+        nonlocal indexed_until
+        while indexed_until < end:
+            position = indexed_until
+            if position + 5 <= source_length:
+                key = prefix_key(position)
+                latest[key] = position
+                recent.append((position, key))
+            indexed_until += 1
+
+        oldest_valid = end - window
+        while recent and recent[0][0] < oldest_valid:
+            old_position, old_key = recent.popleft()
+            if latest.get(old_key) == old_position:
+                del latest[old_key]
+
+    def find_match(position: int, max_length: int) -> tuple[int, int] | None:
+        if position + 5 > source_length:
+            return None
+
+        previous = latest.get(prefix_key(position))
+        if previous is None:
+            return None
+
+        distance = position - previous
+        if distance < 1 or distance > window:
+            return None
+
+        limit = min(max_length, source_length - position)
+        length = 5
+        while length < limit and source[previous + (length % distance)] == source[position + length]:
+            length += 1
+        return (length, distance) if length >= 5 else None
+
+    i = 0
+    while i < source_length:
+        remember_until(i)
+        match = find_match(i, 130)
+        if match:
+            match_length, distance = match
+            out.append(0x80 | (match_length - 3))
+            out.extend(distance.to_bytes(2, "little"))
+            i += match_length
             continue
 
         literal_start = i
         i += 1
-        while i < len(source) and i - literal_start < 128:
-            found = False
-            start2 = max(0, i - window)
-            for pos in range(i - 1, start2 - 1, -1):
-                distance = i - pos
-                max_probe = min(5, len(source) - i)
-                length = 0
-                while length < max_probe and source[pos + (length % distance)] == source[i + length]:
-                    length += 1
-                if length >= 5:
-                    found = True
-                    break
-            if found:
+        while i < source_length and i - literal_start < 128:
+            remember_until(i)
+            # The literal collector only needs to know whether the next
+            # token can begin a five-byte back-reference.
+            if find_match(i, 5):
                 break
             i += 1
 
         literal = source[literal_start:i]
         out.append(len(literal) - 1)
         out.extend(literal)
+
     return bytes(out)
 
 
@@ -180,27 +211,35 @@ def _encode_vm_image(
     rng: random.Random,
     record_xor: int,
     junk_records: int,
+    header_marker: bytes,
+    header_order: list[int],
+    constant_tags: dict[str, int],
 ) -> tuple[bytes, int, int, int, int]:
-    """Pack constants, prototypes, masks and scrambled records into one image."""
-    image = bytearray(b"C4VM")
-    _write_u32(image, len(program.constants))
-    _write_u32(image, len(program.protos))
-    _write_u32(image, program.entry_proto)
+    """Pack constants, prototypes, masks and scrambled records into one image.
+
+    The header marker, header field order, and constant discriminators are
+    generated independently for every build. There is deliberately no fixed
+    textual VM signature such as ``C4VM`` for offline scanners to key on.
+    """
+    image = bytearray(header_marker)
+    header_values = (len(program.constants), len(program.protos), program.entry_proto)
+    for field_index in header_order:
+        _write_u32(image, header_values[field_index])
 
     for value in program.constants:
         if value is None:
-            image.append(0)
+            image.append(constant_tags["nil"])
         elif isinstance(value, bool):
-            image.append(1)
+            image.append(constant_tags["boolean"])
             image.append(1 if value else 0)
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
-            image.append(2)
+            image.append(constant_tags["number"])
             _write_string(image, repr(value))
         elif isinstance(value, str):
-            image.append(3)
+            image.append(constant_tags["string"])
             _write_bytes(image, value.encode("utf-8", "surrogateescape"))
         elif isinstance(value, tuple) and all(isinstance(x, str) for x in value):
-            image.append(4)
+            image.append(constant_tags["string_tuple"])
             _write_u32(image, len(value))
             for item in value:
                 _write_string(image, item)
@@ -286,13 +325,23 @@ def _encode_vm_image(
     return bytes(image), total_records, max_registers, len(program.protos), len(program.constants)
 
 
-def _lua_decoder(name: str, bx: str, band: str, ls: str, rs: str, salt: int, shifts: tuple[int, int, int]) -> str:
+def _lua_decoder(
+    name: str,
+    bx: str,
+    band: str,
+    ls: str,
+    rs: str,
+    salt: int,
+    shifts: tuple[int, int, int],
+    local_names: tuple[str, str, str, str, str, str],
+) -> str:
     sa, sb, sc = shifts
+    data_arg, key_arg, stream_local, output_local, index_local, value_local = local_names
     return (
-        f"{name}=function(z,k)local s={bx}(k,{salt});local o={{}};"
-        f"for i=1,#z do s={bx}(s,((i*17881)%4294967296));s={bx}(s,{ls}(s,{sa}));"
-        f"s={bx}(s,{rs}(s,{sb}));s={bx}(s,{ls}(s,{sc}));"
-        f"local v=(z[i]-((i-1)*13+{salt}))%256;o[i]={bx}(v,{band}(s,255)) end;return o end;"
+        f"{name}=function({data_arg},{key_arg})local {stream_local}={bx}({key_arg},{salt});local {output_local}={{}};"
+        f"for {index_local}=1,#{data_arg} do {stream_local}={bx}({stream_local},(({index_local}*17881)%4294967296));{stream_local}={bx}({stream_local},{ls}({stream_local},{sa}));"
+        f"{stream_local}={bx}({stream_local},{rs}({stream_local},{sb}));{stream_local}={bx}({stream_local},{ls}({stream_local},{sc}));"
+        f"local {value_local}=({data_arg}[{index_local}]-(({index_local}-1)*13+{salt}))%256;{output_local}[{index_local}]={bx}({value_local},{band}({stream_local},255)) end;return {output_local} end;"
     )
 
 
@@ -331,20 +380,34 @@ def build_bytecode_vm(
     opcodes = dict(zip(logical_ops, op_values))
     record_xor = rng.randrange(1, MASK32)
 
+    header_marker = bytes(rng.randrange(0, 256) for _ in range(12))
+    header_order = [0, 1, 2]
+    rng.shuffle(header_order)
+    tag_values = rng.sample(range(17, 250), 5)
+    constant_tags = dict(zip(("nil", "boolean", "number", "string", "string_tuple"), tag_values))
     raw_image, total_records, max_registers, compiled_functions, constant_count = _encode_vm_image(
         program,
         opcodes=opcodes,
         rng=rng,
         record_xor=record_xor,
         junk_records=max(junk, dead_count + decoy_count),
+        header_marker=header_marker,
+        header_order=header_order,
+        constant_tags=constant_tags,
     )
-    compressed = _pack_lz(raw_image)
-    compression_applied = bool(vm_compression and len(compressed) < len(raw_image))
-    stored = compressed if compression_applied else raw_image
+    if vm_compression:
+        compressed = _pack_lz(raw_image)
+        compression_applied = len(compressed) < len(raw_image)
+        stored = compressed if compression_applied else raw_image
+    else:
+        # Compression is opt-in. Do not run the LZ encoder and discard its
+        # output when the feature is disabled.
+        compression_applied = False
+        stored = raw_image
 
     shifts_pool = [(5, 13, 7), (7, 11, 17), (9, 5, 13), (13, 17, 5), (11, 7, 19)]
     rng.shuffle(shifts_pool)
-    layer_count = max(2, min(4, relay_layers - 1))
+    layer_count = max(2, min(4, relay_layers - 1, decoder_variants))
     encrypted = stored
     layer_specs: list[tuple[int, int, tuple[int, int, int]]] = []
     payload_key = rng.randrange(1, MASK32)
@@ -370,37 +433,46 @@ def build_bytecode_vm(
     regs = name(); stack = name(); sp = name(); mark = name(); args_name = name(); globals_name = name(); env = name(); pc = name(); opv = name()
     a_name = name(); b_name = name(); c_name = name(); d_name = name(); e_name = name(); nextpc = name(); jumped = name(); row = name(); p_name = name()
     parser_tmp = name(); outer_env = name(); global_fallback = name(); diag = name(); diag_data = name(); diag_buf = name(); diag_state = name()
+    marker_table = name(); marker_index = name(); header_values = name(); header_index = name(); header_slot = name(); header_order_local = name()
+    const_index = name(); const_kind = name(); const_count_local = name(); proto_count_local = name(); entry_proto_local = name()
+    tuple_index = name(); tuple_count = name(); const_bytes_local = name(); const_table_local = name()
+    proto_index = name(); proto_local = name(); param_count_local = name(); param_index = name(); params_array_local = name()
+    field_count_local = name(); field_index_local = name(); record_field_order = name(); record_index = name(); field_slot = name()
+    record_local = name(); field_value_local = name()
+    trailer_index = name(); trailer_local = name(); checksum_local = name(); checksum_index = name(); stored_checksum_local = name()
+    build_arg = name(); boot_args = name()
+    env_ok_name, env_value_name = name(), name()
     # The runtime aliases must be the closure parameters themselves. Generating a
     # second independent set of names leaves the emitted dispatcher calling
     # undefined globals before the body has initialized anything.
     outer_params = [bx, band, bor, ls, rs, char, concat, pack, unpack, typ, nxt, getenv, name()]
     tonumber = outer_params[12]
 
-    decoder_names = [name() for _ in range(decoder_variants)]
-    decoder_defs = "".join(_lua_decoder(fn, bx, band, ls, rs, salt, shifts) for fn, (_, salt, shifts) in zip(decoder_names, layer_specs))
-    # We select a randomized permutation of the aliases rather than matching alias
-    # order to encryption order.
-    decoder_order = list(range(layer_count))
-    rng.shuffle(decoder_order)
-    # Each decoder is tied to exactly one layer; reverse application order remains
-    # required to undo encryption. Only the alias positions are scrambled.
-    inverse_by_layer = []
-    for index, (layer_key, _salt, _shifts) in enumerate(layer_specs):
-        inverse_by_layer.append(decoder_names[index])
+    decoder_names = [name() for _ in range(layer_count)]
+    decoder_locals = [tuple(name() for _ in range(6)) for _ in range(layer_count)]
+    decoder_defs = "".join(
+        _lua_decoder(fn, bx, band, ls, rs, salt, shifts, locals_)
+        for fn, (_, salt, shifts), locals_ in zip(decoder_names, layer_specs, decoder_locals)
+    )
+    inverse_by_layer = list(decoder_names)
 
     decompress = name()
+    dec_z, dec_n, dec_o, dec_oi, dec_i, dec_h, dec_len, dec_j, dec_dist = [name() for _ in range(9)]
     decompress_def = (
-        f"{decompress}=function(z)local n=z[3]+{ls}(z[4],8)+{ls}(z[5],16)+{ls}(z[6],24);local o={{}};local oi=0;local i=7;"
-        f"while i<=#z do local h=z[i];i=i+1;if h<128 then local len=h+1;for j=1,len do oi=oi+1;o[oi]=z[i];i=i+1 end;"
-        f"else local len=(h%128)+3;local dist=z[i]+{ls}(z[i+1],8);i=i+2;if dist<1 or dist>oi then return nil end;"
-        f"for j=1,len do oi=oi+1;o[oi]=o[oi-dist] end end end;if oi~=n then return nil end;return o end;"
+        f"{decompress}=function({dec_z})local {dec_n}={dec_z}[3]+{ls}({dec_z}[4],8)+{ls}({dec_z}[5],16)+{ls}({dec_z}[6],24);local {dec_o}={{}};local {dec_oi}=0;local {dec_i}=7;"
+        f"while {dec_i}<=#{dec_z} do local {dec_h}={dec_z}[{dec_i}];{dec_i}={dec_i}+1;if {dec_h}<128 then local {dec_len}={dec_h}+1;for {dec_j}=1,{dec_len} do {dec_oi}={dec_oi}+1;{dec_o}[{dec_oi}]={dec_z}[{dec_i}];{dec_i}={dec_i}+1 end;"
+        f"else local {dec_len}=({dec_h}%128)+3;local {dec_dist}={dec_z}[{dec_i}]+{ls}({dec_z}[{dec_i}+1],8);{dec_i}={dec_i}+2;if {dec_dist}<1 or {dec_dist}>{dec_oi} then return nil end;"
+        f"for {dec_j}=1,{dec_len} do {dec_oi}={dec_oi}+1;{dec_o}[{dec_oi}]={dec_o}[{dec_oi}-{dec_dist}] end end end;if {dec_oi}~={dec_n} then return nil end;return {dec_o} end;"
     )
 
+    rd8_value, rd32_a, rd32_b, rd32_c, rd32_d = [name() for _ in range(5)]
+    rdbytes_count, rdbytes_table, rdbytes_index = [name() for _ in range(3)]
+    rdstr_bytes, rdstr_table, rdstr_index = [name() for _ in range(3)]
     reader_defs = (
-        f"local {cursor}=1;{read8}=function()local x={image}[{cursor}] or 0;{cursor}={cursor}+1;return x end;"
-        f"{read32}=function()local x={read8}();local y={read8}();local z={read8}();local w={read8}();return x+{ls}(y,8)+{ls}(z,16)+{ls}(w,24) end;"
-        f"{readbytes}=function()local n={read32}();local o={{}};for i=1,n do o[i]={read8}() end;return o end;"
-        f"{readstr}=function()local z={readbytes}();local o={{}};for i=1,#z do o[i]={char}(z[i]) end;return {concat}(o) end;"
+        f"local {cursor}=1;{read8}=function()local {rd8_value}={image}[{cursor}] or 0;{cursor}={cursor}+1;return {rd8_value} end;"
+        f"{read32}=function()local {rd32_a}={read8}();local {rd32_b}={read8}();local {rd32_c}={read8}();local {rd32_d}={read8}();return {rd32_a}+{ls}({rd32_b},8)+{ls}({rd32_c},16)+{ls}({rd32_d},24) end;"
+        f"{readbytes}=function()local {rdbytes_count}={read32}();local {rdbytes_table}={{}};for {rdbytes_index}=1,{rdbytes_count} do {rdbytes_table}[{rdbytes_index}]={read8}() end;return {rdbytes_table} end;"
+        f"{readstr}=function()local {rdstr_bytes}={readbytes}();local {rdstr_table}={{}};for {rdstr_index}=1,#{rdstr_bytes} do {rdstr_table}[{rdstr_index}]={char}({rdstr_bytes}[{rdstr_index}]) end;return {concat}({rdstr_table}) end;"
     )
 
     # Keep runtime diagnostics useful without embedding their plaintext in the emitted VM.
@@ -415,6 +487,7 @@ def build_bytecode_vm(
         7: "Celestial VM: missing instruction at pc ",
         8: "Celestial VM: bytecode guard failed at pc ",
         9: "Celestial VM: payload integrity check failed",
+        10: "Celestial VM: invalid build argument",
     }
     diagnostic_key = rng.randrange(1, 256)
     encoded_diagnostics: list[list[int]] = []
@@ -425,36 +498,98 @@ def build_bytecode_vm(
             for pos, byte in enumerate(message, 1)
         ])
     diagnostic_table = "{" + ",".join(_lua_bytes(values) for values in encoded_diagnostics) + "}"
+    diag_id, diag_tail, diag_index, diag_message = [name() for _ in range(4)]
     diagnostic_def = (
         f"local {diag_data}={diagnostic_table};"
-        f"local {diag}=function(id,tail)local {diag_state}={diag_data}[id];local {diag_buf}={{}};"
-        f"for i=1,#{diag_state} do {diag_buf}[i]={char}({bx}({diag_state}[i],{band}(({diagnostic_key}+i*131+id*173)%256))) end;"
-        f"local msg={concat}({diag_buf});if tail~=nil then msg=msg..tail end;error(msg,0) end;"
+        f"local {diag}=function({diag_id},{diag_tail})local {diag_state}={diag_data}[{diag_id}];local {diag_buf}={{}};"
+        f"for {diag_index}=1,#{diag_state} do {diag_buf}[{diag_index}]={char}({bx}({diag_state}[{diag_index}],{band}(({diagnostic_key}+{diag_index}*131+{diag_id}*173)%256))) end;"
+        f"local {diag_message}={concat}({diag_buf});if {diag_tail}~=nil then {diag_message}={diag_message}..{diag_tail} end;error({diag_message},0) end;"
     )
 
+    marker_literal = _lua_bytes(list(header_marker))
+    header_order_literal = _lua_bytes([value + 1 for value in header_order])
+    tag_names = {key: str(value) for key, value in constant_tags.items()}
+    proto_slot_order = list(range(1, 9))
+    rng.shuffle(proto_slot_order)
+    proto_slots = dict(zip(("params", "vararg", "count", "start", "opmask", "argmask", "salt", "code"), proto_slot_order))
+    scope_slot_order = list(range(1, 4))
+    rng.shuffle(scope_slot_order)
+    scope_slots = dict(zip(("parent", "values", "varargs"), scope_slot_order))
     parser = (
-        f"local {const_table}={{}};local {proto_table}={{}};local m1={read8}();local m2={read8}();local m3={read8}();local m4={read8}();"
-        f'if m1~=67 or m2~=52 or m3~=86 or m4~=77 then {diag}(1) end;'
-        f"local cn={read32}();local pn={read32}();local entry={read32}()+1;"
-        f"for i=1,cn do local k={read8}();if k==0 then {const_table}[i]=nil elseif k==1 then {const_table}[i]={read8}()~=0 elseif k==2 then {const_table}[i]={tonumber}({readstr}()) elseif k==3 then local q={readbytes}();local t={{}};for j=1,#q do t[j]={char}(q[j]) end;{const_table}[i]={concat}(t) elseif k==4 then local n={read32}();local t={{}};for j=1,n do t[j]={readstr}() end;{const_table}[i]=t end end;"
-        f"for i=1,pn do local q={{params={{}}}};local pcnt={read32}();for j=1,pcnt do q.params[j]={readstr}() end;q.vararg={read8}()~=0;q.maxregs={read32}();q.count={read32}();q.real={read32}();q.start={read32}();q.opmask={read32}();q.argmask={read32}();q.salt={read32}();q.fields={{}};local fc={read8}();for j=1,fc do q.fields[j]={read8}() end;q.code={{}};for j=1,q.count do local r={{}};for k=1,8 do local f=q.fields[k]+1;r[f]={read32}() end;q.code[j]=r end;{proto_table}[i]=q end;"
-        f'local ti={cursor};local tr={read32}();local st={read32}();local chk=0;for i=1,ti-1 do chk={bx}(chk,((({image}[i] or 0)+1)*(i+16))%4294967296) end;if st~={bx}(chk,tr) then {diag}(9) end;'
+        f"local {const_table}={{}};local {proto_table}={{}};local {marker_table}={marker_literal};"
+        f"for {marker_index}=1,#{marker_table} do if {read8}()~={marker_table}[{marker_index}] then {diag}(1) end end;"
+        f"local {header_values}={{}};local {header_order_local}={header_order_literal};"
+        f"for {header_index}=1,3 do {header_slot}={header_order_local}[{header_index}];{header_values}[{header_slot}]={read32}() end;"
+        f"local {const_count_local}={header_values}[1];local {proto_count_local}={header_values}[2];local {entry_proto_local}={header_values}[3]+1;"
+        f"for {const_index}=1,{const_count_local} do local {const_kind}={read8}();"
+        f"if {const_kind}=={tag_names['nil']} then {const_table}[{const_index}]=nil "
+        f"elseif {const_kind}=={tag_names['boolean']} then {const_table}[{const_index}]={read8}()~=0 "
+        f"elseif {const_kind}=={tag_names['number']} then {const_table}[{const_index}]={tonumber}({readstr}()) "
+        f"elseif {const_kind}=={tag_names['string']} then local {const_bytes_local}={readbytes}();local {const_table_local}={{}};for {tuple_index}=1,#{const_bytes_local} do {const_table_local}[{tuple_index}]={char}({const_bytes_local}[{tuple_index}]) end;{const_table}[{const_index}]={concat}({const_table_local}) "
+        f"elseif {const_kind}=={tag_names['string_tuple']} then local {tuple_count}={read32}();local {const_table_local}={{}};for {tuple_index}=1,{tuple_count} do {const_table_local}[{tuple_index}]={readstr}() end;{const_table}[{const_index}]={const_table_local} "
+        f"else {diag}(2) end end;"
+        f"for {proto_index}=1,{proto_count_local} do local {proto_local}={{}};local {params_array_local}={{}};local {param_count_local}={read32}();"
+        f"for {param_index}=1,{param_count_local} do {params_array_local}[{param_index}]={readstr}() end;"
+        f"{proto_local}[{proto_slots['params']}]={params_array_local};{proto_local}[{proto_slots['vararg']}]={read8}()~=0;{read32}();"
+        f"{proto_local}[{proto_slots['count']}]={read32}();{read32}();{proto_local}[{proto_slots['start']}]={read32}();"
+        f"{proto_local}[{proto_slots['opmask']}]={read32}();{proto_local}[{proto_slots['argmask']}]={read32}();{proto_local}[{proto_slots['salt']}]={read32}();"
+        f"local {record_field_order}={{}};local {field_count_local}={read8}();for {field_index_local}=1,{field_count_local} do {record_field_order}[{field_index_local}]={read8}() end;"
+        f"{proto_local}[{proto_slots['code']}]={{}};for {record_index}=1,{proto_local}[{proto_slots['count']}] do local {record_local}={{}};"
+        f"for {field_slot}=1,8 do local {field_value_local}={record_field_order}[{field_slot}]+1;{record_local}[{field_value_local}]={read32}() end;"
+        f"{proto_local}[{proto_slots['code']}][{record_index}]={record_local} end;{proto_table}[{proto_index}]={proto_local} end;"
+        f"local {trailer_index}={cursor};local {trailer_local}={read32}();local {stored_checksum_local}={read32}();local {checksum_local}=0;"
+        f"for {checksum_index}=1,{trailer_index}-1 do {checksum_local}={bx}({checksum_local},((({image}[{checksum_index}] or 0)+1)*({checksum_index}+16))%4294967296) end;"
+        f"if {stored_checksum_local}~={bx}({checksum_local},{trailer_local}) then {diag}(9) end;"
     )
 
-    const_def = f"local {const_cache}={{}};{const_fn}=function(id)local h={const_cache}[id];if h~=nil then return h end;local v={const_table}[id];{const_cache}[id]=v;return v end;"
-    bin_def = (
-        f"local {bin_fn}=function(o,a,b)if o==2 then return a==b elseif o==3 then return a~=b elseif o==4 then return a<b elseif o==5 then return a<=b elseif o==6 then return a>b elseif o==7 then return a>=b elseif o==8 then return a+b elseif o==9 then return a-b elseif o==10 then return a*b elseif o==11 then return a/b elseif o==12 then return a//b elseif o==13 then return a%b elseif o==14 then return a^b elseif o==15 then return a..b elseif o==16 then return {band}(a,b) elseif o==17 then return {bor}(a,b) elseif o==18 then return {bx}(a,b) elseif o==19 then return {ls}(a,b) elseif o==20 then return {rs}(a,b) end end;"
+
+    const_id_name, const_cached_name, const_value_name = [name() for _ in range(3)]
+    bin_op_name, bin_left_name, bin_right_name = [name() for _ in range(3)]
+    unary_op_name, unary_value_name = [name() for _ in range(2)]
+    const_def = (
+        f"local {const_cache}={{}};{const_fn}=function({const_id_name})local {const_cached_name}={const_cache}[{const_id_name}];"
+        f"if {const_cached_name}~=nil then return {const_cached_name} end;local {const_value_name}={const_table}[{const_id_name}];"
+        f"{const_cache}[{const_id_name}]={const_value_name};return {const_value_name} end;"
     )
-    unary_def = f"local {unary_fn}=function(o,a)if o==0 then return -a elseif o==1 then return not a elseif o==2 then return #a elseif o==3 then return {bx}(a,4294967295) end end;"
+    bin_def = (
+        f"local {bin_fn}=function({bin_op_name},{bin_left_name},{bin_right_name})"
+        f"if {bin_op_name}==2 then return {bin_left_name}=={bin_right_name} elseif {bin_op_name}==3 then return {bin_left_name}~={bin_right_name} "
+        f"elseif {bin_op_name}==4 then return {bin_left_name}<{bin_right_name} elseif {bin_op_name}==5 then return {bin_left_name}<={bin_right_name} "
+        f"elseif {bin_op_name}==6 then return {bin_left_name}>{bin_right_name} elseif {bin_op_name}==7 then return {bin_left_name}>={bin_right_name} "
+        f"elseif {bin_op_name}==8 then return {bin_left_name}+{bin_right_name} elseif {bin_op_name}==9 then return {bin_left_name}-{bin_right_name} "
+        f"elseif {bin_op_name}==10 then return {bin_left_name}*{bin_right_name} elseif {bin_op_name}==11 then return {bin_left_name}/{bin_right_name} "
+        f"elseif {bin_op_name}==12 then return {bin_left_name}//{bin_right_name} elseif {bin_op_name}==13 then return {bin_left_name}%{bin_right_name} "
+        f"elseif {bin_op_name}==14 then return {bin_left_name}^{bin_right_name} elseif {bin_op_name}==15 then return {bin_left_name}..{bin_right_name} "
+        f"elseif {bin_op_name}==16 then return {band}({bin_left_name},{bin_right_name}) elseif {bin_op_name}==17 then return {bor}({bin_left_name},{bin_right_name}) "
+        f"elseif {bin_op_name}==18 then return {bx}({bin_left_name},{bin_right_name}) elseif {bin_op_name}==19 then return {ls}({bin_left_name},{bin_right_name}) elseif {bin_op_name}==20 then return {rs}({bin_left_name},{bin_right_name}) end end;"
+    )
+    unary_def = (
+        f"local {unary_fn}=function({unary_op_name},{unary_value_name})"
+        f"if {unary_op_name}==0 then return -{unary_value_name} elseif {unary_op_name}==1 then return not {unary_value_name} "
+        f"elseif {unary_op_name}==2 then return #{unary_value_name} elseif {unary_op_name}==3 then return {bx}({unary_value_name},4294967295) end end;"
+    )
+
+    # Every interpreter temporary and nested local gets a build-specific name.
+    # These are deliberately generated after scanning the protected source so
+    # they cannot collide with source identifiers or one another.
+    scope_cursor, scope_index = name(), name()
+    global_key, global_value = name(), name()
+    vararg_index = name()
+    call_argc, call_fp, call_fn, call_args, call_index = [name() for _ in range(5)]
+    dyn_marker, dyn_fp, dyn_fn, dyn_argc, dyn_args, dyn_index = [name() for _ in range(6)]
+    pop_value, pop_index = name(), name()
+    loop_current, loop_limit, loop_step = [name() for _ in range(3)]
+    iter_fn, iter_state, iter_control, iter_names, iter_values = [name() for _ in range(5)]
+    iter_key, iter_value, iter_index = [name() for _ in range(3)]
 
     # Build dispatch clauses in a different order every build. The opcode values
-    # themselves were already randomized above.
+    # themselves and all clause-local identifiers are independently randomized.
     clauses = [
         ("LOAD_CONST", f"{regs}[{a_name}]={const_fn}({b_name}+1)"),
-        ("LOAD_VAR", f"local e={env};for _=1,{b_name} do e=e.__p end;{regs}[{a_name}]=e.__v[{const_fn}({c_name}+1)]"),
-        ("STORE_VAR", f"local e={env};for _=1,{b_name} do e=e.__p end;e.__v[{const_fn}({c_name}+1)]={regs}[{a_name}]"),
-        ("LOAD_GLOBAL", f"local k={const_fn}({b_name}+1);local v=nil;if {global_fallback} and {global_fallback}~={globals_name} then v={global_fallback}[k] end;if v==nil then v={globals_name}[k] end;{regs}[{a_name}]=v"),
-        ("STORE_GLOBAL", f"local k={const_fn}({b_name}+1);if {global_fallback} and {global_fallback}~={globals_name} then {global_fallback}[k]={regs}[{a_name}] else {globals_name}[k]={regs}[{a_name}] end"),
+        ("LOAD_VAR", f"local {scope_cursor}={env};for {scope_index}=1,{b_name} do {scope_cursor}={scope_cursor}[{scope_slots['parent']}] end;{regs}[{a_name}]={scope_cursor}[{scope_slots['values']}][{const_fn}({c_name}+1)]"),
+        ("STORE_VAR", f"local {scope_cursor}={env};for {scope_index}=1,{b_name} do {scope_cursor}={scope_cursor}[{scope_slots['parent']}] end;{scope_cursor}[{scope_slots['values']}][{const_fn}({c_name}+1)]={regs}[{a_name}]"),
+        ("LOAD_GLOBAL", f"local {global_key}={const_fn}({b_name}+1);local {global_value}=nil;if {global_fallback} and {global_fallback}~={globals_name} then {global_value}={global_fallback}[{global_key}] end;if {global_value}==nil then {global_value}={globals_name}[{global_key}] end;{regs}[{a_name}]={global_value}"),
+        ("STORE_GLOBAL", f"local {global_key}={const_fn}({b_name}+1);if {global_fallback} and {global_fallback}~={globals_name} then {global_fallback}[{global_key}]={regs}[{a_name}] else {globals_name}[{global_key}]={regs}[{a_name}] end"),
         ("MOVE", f"{regs}[{a_name}]={regs}[{b_name}]"),
         ("GET_INDEX", f"{regs}[{a_name}]={regs}[{b_name}][{regs}[{c_name}]]"),
         ("SET_INDEX", f"{regs}[{a_name}][{regs}[{b_name}]]={regs}[{c_name}]"),
@@ -463,25 +598,25 @@ def build_bytecode_vm(
         ("UNARY", f"{regs}[{a_name}]={unary_fn}({c_name},{regs}[{b_name}])"),
         ("MARK_CALL", f"{sp}={sp}+1;{stack}[{sp}]={mark}"),
         ("PUSH_REG", f"{sp}={sp}+1;{stack}[{sp}]={regs}[{a_name}]"),
-        ("PUSH_VARARG", f"for j=1,{args_name}.n do {sp}={sp}+1;{stack}[{sp}]={args_name}[j] end"),
-        ("CALL", f'local argc={a_name};local fp={sp}-argc;local fn={stack}[fp];if {typ}(fn)~="function" then {diag}(3,{pc}.." ("..{typ}(fn)..")") end;local aa={{}};for j=1,argc do aa[j]={stack}[fp+j] end;for j=fp,{sp} do {stack}[j]=nil end;{sp}=fp-1;{sp}={sp}+1;{stack}[{sp}]={pack}(fn({unpack}(aa,1,argc)))'),
-        ("CALL_DYNAMIC", f'local mk={sp};while mk>=1 and {stack}[mk]~={mark} do mk=mk-1 end;if mk<1 then {diag}(4) end;local fp=mk+1;local fn={stack}[fp];if {typ}(fn)~="function" then {diag}(3,{pc}.." ("..{typ}(fn)..")") end;local argc={sp}-fp;local aa={{}};for j=1,argc do aa[j]={stack}[fp+j] end;for j=mk,{sp} do {stack}[j]=nil end;{sp}=mk-1;{sp}={sp}+1;{stack}[{sp}]={pack}(fn({unpack}(aa,1,argc)))'),
-        ("POP_RESULT", f"local x={stack}[{sp}];{stack}[{sp}]=nil;{sp}={sp}-1;{regs}[{a_name}]=x and x[1] or nil"),
-        ("POP_RESULTS", f"local x={stack}[{sp}];{stack}[{sp}]=nil;{sp}={sp}-1;for j=1,{b_name} do {regs}[{a_name}+j-1]=x and x[j] or nil end"),
-        ("EXPAND_RESULT", f"local x={stack}[{sp}];{stack}[{sp}]=nil;{sp}={sp}-1;if x then for j=1,x.n do {sp}={sp}+1;{stack}[{sp}]=x[j] end end"),
+        ("PUSH_VARARG", f"for {vararg_index}=1,{args_name}.n do {sp}={sp}+1;{stack}[{sp}]={args_name}[{vararg_index}] end"),
+        ("CALL", f'local {call_argc}={a_name};local {call_fp}={sp}-{call_argc};local {call_fn}={stack}[{call_fp}];if {typ}({call_fn})~="function" then {diag}(3,{pc}.." ("..{typ}({call_fn})..")") end;local {call_args}={{}};for {call_index}=1,{call_argc} do {call_args}[{call_index}]={stack}[{call_fp}+{call_index}] end;for {call_index}={call_fp},{sp} do {stack}[{call_index}]=nil end;{sp}={call_fp}-1;{sp}={sp}+1;{stack}[{sp}]={pack}({call_fn}({unpack}({call_args},1,{call_argc})))'),
+        ("CALL_DYNAMIC", f'local {dyn_marker}={sp};while {dyn_marker}>=1 and {stack}[{dyn_marker}]~={mark} do {dyn_marker}={dyn_marker}-1 end;if {dyn_marker}<1 then {diag}(4) end;local {dyn_fp}={dyn_marker}+1;local {dyn_fn}={stack}[{dyn_fp}];if {typ}({dyn_fn})~="function" then {diag}(3,{pc}.." ("..{typ}({dyn_fn})..")") end;local {dyn_argc}={sp}-{dyn_fp};local {dyn_args}={{}};for {dyn_index}=1,{dyn_argc} do {dyn_args}[{dyn_index}]={stack}[{dyn_fp}+{dyn_index}] end;for {dyn_index}={dyn_marker},{sp} do {stack}[{dyn_index}]=nil end;{sp}={dyn_marker}-1;{sp}={sp}+1;{stack}[{sp}]={pack}({dyn_fn}({unpack}({dyn_args},1,{dyn_argc})))'),
+        ("POP_RESULT", f"local {pop_value}={stack}[{sp}];{stack}[{sp}]=nil;{sp}={sp}-1;{regs}[{a_name}]={pop_value} and {pop_value}[1] or nil"),
+        ("POP_RESULTS", f"local {pop_value}={stack}[{sp}];{stack}[{sp}]=nil;{sp}={sp}-1;for {pop_index}=1,{b_name} do {regs}[{a_name}+{pop_index}-1]={pop_value} and {pop_value}[{pop_index}] or nil end"),
+        ("EXPAND_RESULT", f"local {pop_value}={stack}[{sp}];{stack}[{sp}]=nil;{sp}={sp}-1;if {pop_value} then for {pop_index}=1,{pop_value}.n do {sp}={sp}+1;{stack}[{sp}]={pop_value}[{pop_index}] end end"),
         ("DROP_RESULT", f"{stack}[{sp}]=nil;{sp}={sp}-1"),
         ("LOAD_VARARG", f"{regs}[{a_name}]={args_name}[1]"),
-        ("UNPACK_VARARG", f"for j=1,{b_name} do {regs}[{a_name}+j-1]={args_name}[j] end"),
+        ("UNPACK_VARARG", f"for {vararg_index}=1,{b_name} do {regs}[{a_name}+{vararg_index}-1]={args_name}[{vararg_index}] end"),
         ("CLOSURE", f"{regs}[{a_name}]={make_fn}({b_name}+1,{env})"),
-        ("ENTER_SCOPE", f"{env}={{__p={env},__v={{}}}}"),
-        ("LEAVE_SCOPE", f"{env}={env}.__p"),
+        ("ENTER_SCOPE", f"{env}={{[{scope_slots['parent']}]={env},[{scope_slots['values']}]={{}}}}"),
+        ("LEAVE_SCOPE", f"{env}={env}[{scope_slots['parent']}]"),
         ("JUMP", f"{pc}={a_name};{jumped}=true"),
         ("JUMP_IF_FALSE", f"if {regs}[{a_name}]==nil or {regs}[{a_name}]==false then {pc}={b_name};{jumped}=true end"),
         ("JUMP_IF_TRUE", f"if {regs}[{a_name}]~=nil and {regs}[{a_name}]~=false then {pc}={b_name};{jumped}=true end"),
-        ("FOR_CHECK", f"local cur={regs}[{a_name}];local lim={regs}[{b_name}];local step={regs}[{c_name}];if (step>=0 and cur>lim) or (step<0 and cur<lim) then {pc}={d_name};{jumped}=true end"),
-        ("ITER_NEXT", f"local iterator={regs}[{a_name}];local state={regs}[{b_name}];local control={regs}[{c_name}];local nms={const_fn}({d_name}+1);local vals;if {typ}(iterator)=='table' then local nk,nv={nxt}(iterator,control);vals={{nk,nv}} else vals={pack}(iterator(state,control)) end;if vals[1]==nil then {pc}={e_name};{jumped}=true else {regs}[{c_name}]=vals[1];for j=1,#nms do {env}.__v[nms[j]]=vals[j] end end"),
-        ("RETURN", f"if {b_name}==0 then return end;return {regs}[{b_name}]"),
-        ("RETURN_CALL", f"local x={stack}[{sp}];{stack}[{sp}]=nil;{sp}={sp}-1;return {unpack}(x,1,x.n)"),
+        ("FOR_CHECK", f"local {loop_current}={regs}[{a_name}];local {loop_limit}={regs}[{b_name}];local {loop_step}={regs}[{c_name}];if ({loop_step}>=0 and {loop_current}>{loop_limit}) or ({loop_step}<0 and {loop_current}<{loop_limit}) then {pc}={d_name};{jumped}=true end"),
+        ("ITER_NEXT", f"local {iter_fn}={regs}[{a_name}];local {iter_state}={regs}[{b_name}];local {iter_control}={regs}[{c_name}];local {iter_names}={const_fn}({d_name}+1);local {iter_values};if {typ}({iter_fn})=='table' then local {iter_key},{iter_value}={nxt}({iter_fn},{iter_control});{iter_values}={{{iter_key},{iter_value}}} else {iter_values}={pack}({iter_fn}({iter_state},{iter_control})) end;if {iter_values}[1]==nil then {pc}={e_name};{jumped}=true else {regs}[{c_name}]={iter_values}[1];for {iter_index}=1,#{iter_names} do {env}[{scope_slots['values']}][{iter_names}[{iter_index}]]={iter_values}[{iter_index}] end end"),
+        ("RETURN", f"if {a_name}==0 then return end;return {regs}[{b_name}]"),
+        ("RETURN_CALL", f"local {pop_value}={stack}[{sp}];{stack}[{sp}]=nil;{sp}={sp}-1;return {unpack}({pop_value},1,{pop_value}.n)"),
         ("RETURN_VARARG", f"return {unpack}({args_name},1,{args_name}.n)"),
         ("RETURN_STACK", f"return {unpack}({stack},1,{sp})"),
         ("DROP", ""),
@@ -490,36 +625,39 @@ def build_bytecode_vm(
     rng.shuffle(clauses)
     dispatch = "".join(("if" if i == 0 else "elseif") + f" {opv}=={opcodes[k]} then {code} " for i,(k,code) in enumerate(clauses)) + f"else {diag}(5) end"
 
+    run_pid = name()
+    run_proto = name()
+    run_guard = name()
     run_def = (
-        f"{run}=function(pid,{env},...)local {regs}={{}};local {stack}={{}};local {sp}=0;local {mark}={{}};local {args_name}={pack}(...);"
-        f"local {globals_name}={outer_env};local p={proto_table}[pid];if not p then {diag}(6,pid) end;local {pc}=p.start or 1;"
-        # The parser has already de-permuted each physical record back into the
-        # canonical 1..8 tuple (op,a,b,c,d,e,next,guard). Do not apply p.fields a
-        # second time in the hot dispatch loop.
-        f"while {pc}<=p.count do local {row}=p.code[{pc}];if not {row} then {diag}(7,{pc}) end;local {opv}={bx}({row}[1],p.opmask);"
-        f"local {a_name}={bx}({row}[2],p.argmask);local {b_name}={bx}({row}[3],p.argmask);"
-        f"local {c_name}={bx}({row}[4],p.argmask);local {d_name}={bx}({row}[5],p.argmask);"
-        f"local {e_name}={bx}({row}[6],p.argmask);local {nextpc}={bx}({row}[7],p.argmask);"
-        f"local g={bx}({bx}({bx}({record_xor},p.salt),{opv}),{bx}({bx}({bx}({bx}({bx}({bx}({a_name}*33,{b_name}*97),{c_name}*7),{d_name}*11),{e_name}*17),{nextpc}*193)));"
-        f'if {row}[8]~=g then {diag}(8,{pc}) end;local {jumped}=false;{dispatch};if not {jumped} then {pc}={nextpc} end end end;'
+        f"{run}=function({run_pid},{env},...)local {regs}={{}};local {stack}={{}};local {sp}=0;local {mark}={{}};local {args_name}={pack}(...);"
+        f"local {globals_name}={outer_env};local {run_proto}={proto_table}[{run_pid}];if not {run_proto} then {diag}(6,{run_pid}) end;local {pc}={run_proto}[{proto_slots['start']}] or 1;"
+        f"while {pc}<={run_proto}[{proto_slots['count']}] do local {row}={run_proto}[{proto_slots['code']}][{pc}];if not {row} then {diag}(7,{pc}) end;local {opv}={bx}({row}[1],{run_proto}[{proto_slots['opmask']}]);"
+        f"local {a_name}={bx}({row}[2],{run_proto}[{proto_slots['argmask']}]);local {b_name}={bx}({row}[3],{run_proto}[{proto_slots['argmask']}]);"
+        f"local {c_name}={bx}({row}[4],{run_proto}[{proto_slots['argmask']}]);local {d_name}={bx}({row}[5],{run_proto}[{proto_slots['argmask']}]);"
+        f"local {e_name}={bx}({row}[6],{run_proto}[{proto_slots['argmask']}]);local {nextpc}={bx}({row}[7],{run_proto}[{proto_slots['argmask']}]);"
+        f"local {run_guard}={bx}({bx}({bx}({record_xor},{run_proto}[{proto_slots['salt']}]),{opv}),{bx}({bx}({bx}({bx}({bx}({bx}({a_name}*33,{b_name}*97),{c_name}*7),{d_name}*11),{e_name}*17),{nextpc}*193)));"
+        f'if {row}[8]~={run_guard} then {diag}(8,{pc}) end;local {jumped}=false;{dispatch};if not {jumped} then {pc}={nextpc} end end end;'
     )
+    make_pid, make_parent, make_scope, make_args, make_proto, make_index = [name() for _ in range(6)]
     make_def = (
-        f"{make_fn}=function(pid,parent)return function(...)local e={{__p=parent,__v={{}}}};local aa={pack}(...);local p={proto_table}[pid];"
-        f"for i=1,#p.params do e.__v[p.params[i]]=aa[i] end;if p.vararg then e.__v.__varargs=aa end;return {run}(pid,e,{unpack}(aa,1,aa.n)) end end;"
+        f"{make_fn}=function({make_pid},{make_parent})return function(...)local {make_scope}={{[{scope_slots['parent']}]={make_parent},[{scope_slots['values']}]={{}}}};local {make_args}={pack}(...);local {make_proto}={proto_table}[{make_pid}];"
+        f"for {make_index}=1,#{make_proto}[{proto_slots['params']}] do {make_scope}[{scope_slots['values']}][{make_proto}[{proto_slots['params']}][{make_index}]]={make_args}[{make_index}] end;if {make_proto}[{proto_slots['vararg']}] then {make_scope}[{scope_slots['values']}][{scope_slots['varargs']}]={make_args} end;return {run}({make_pid},{make_scope},{unpack}({make_args},1,{make_args}.n)) end end;"
     )
 
     # Opaque arithmetic is mixed into the loader and carries no readable diagnostic.
     opaque = []
     for _ in range(anti_count + decoy_count):
-        q = rng.randrange(1, MASK32); r = rng.randrange(1, MASK32); sh = rng.randrange(1, 24)
-        opaque.append(f"do local q={q};q={bx}(q,{r});q={ls}(q,{sh});q={bx}(q,{q^r});if {band}(q,1)==2 then return end end;")
+        value = rng.randrange(1, MASK32); salt_value = rng.randrange(1, MASK32); shift_value = rng.randrange(1, 24)
+        opaque_name = name()
+        opaque_xor = value ^ salt_value
+        opaque.append(f"do local {opaque_name}={value};{opaque_name}={bx}({opaque_name},{salt_value});{opaque_name}={ls}({opaque_name},{shift_value});{opaque_name}={bx}({opaque_name},{opaque_xor});if {band}({opaque_name},1)==2 then return end end;")
 
     body = (
         f"return(function({','.join(outer_params)},...)"
         # Prefer the current function environment when the host exposes it, but
         # fall back to Luau's global table.  Some executor/sandbox contexts can
         # omit getfenv even though normal globals such as print remain available.
-        f"local {outer_env}=(_G);local {global_fallback}=nil;if {getenv} then local ok,e=pcall({getenv},1);if ok and {typ}(e)=='table' then {global_fallback}=e end end;"
+        f"local {outer_env}=(_G);local {global_fallback}=nil;if {getenv} then local {env_ok_name},{env_value_name}=pcall({getenv},1);if {env_ok_name} and {typ}({env_value_name})=='table' then {global_fallback}={env_value_name} end end;"
         + "".join(opaque)
         + decoder_defs
         + diagnostic_def
@@ -535,7 +673,9 @@ def build_bytecode_vm(
         + unary_def
         + run_def
         + make_def
-        + f"return {run}(entry,{{__p=nil,__v={{}}}},...);end)"
+        + f"local {boot_args}={pack}(...);local {build_arg}={boot_args}[1];"
+        + f"if {typ}({build_arg})~='string' or #{build_arg}~=32 or {build_arg}:match('^[0-9a-f]+$')==nil then {diag}(10) end;"
+        + f"return {run}({entry_proto_local},{{[{scope_slots['parent']}]=nil,[{scope_slots['values']}]={{}}}},{unpack}({boot_args},2,{boot_args}.n));end)"
         + "(" + ",".join([
             "bit32.bxor", "bit32.band", "bit32.bor", "bit32.lshift", "bit32.rshift",
             "string.char", "table.concat", "table.pack", "table.unpack or unpack", "type", "next", "getfenv", "tonumber",
@@ -545,9 +685,18 @@ def build_bytecode_vm(
     # The outer closure is intentionally invoked with the captured top-level
     # varargs as its final argument expansion. Lua/Luau permits `...` as the
     # final expression of a function-call argument list.
-    wrapper = body
-    # Collapse the generated runtime like the reference sample.
-    wrapper = wrapper.replace("\n", "")
+    wrapper = body.replace("\n", "")
+    # Each build uses a different compact line layout. Newlines are inserted
+    # only after statement delimiters, so they are syntactic whitespace rather
+    # than a semantics-changing transform. The seed is build-specific.
+    laid_out: list[str] = []
+    for segment_index, segment in enumerate(wrapper.split(";")):
+        laid_out.append(segment)
+        if segment_index < wrapper.count(";") and rng.random() < 0.34:
+            laid_out.append(";\n" + " " * rng.randrange(0, 4))
+        elif segment_index < wrapper.count(";"):
+            laid_out.append(";")
+    wrapper = "".join(laid_out)
 
     return BytecodeVMArtifact(
         source=wrapper,

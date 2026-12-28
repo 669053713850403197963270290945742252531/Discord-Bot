@@ -36,12 +36,15 @@ class ObfuscationConfig:
     # VM values below are baseline intensity anchors. build_vm derives a
     # source-complexity profile and converts each anchor into a randomized
     # per-build range before selecting the actual budget.
-    junk_instructions: int = 14
+    # Protected builds intentionally use a high polymorphic-noise budget.
+    # These are complexity-scaled anchors, not literal output counts; each build
+    # derives fresh decoy totals, opcode mappings, masks, and payload layouts.
+    junk_instructions: int = 512
     noise_blocks: int = 0
-    control_flow_decoys: int = 16
-    dead_code_blocks: int = 12
-    anti_tamper_checks: int = 4
-    payload_layers: int = 2
+    control_flow_decoys: int = 600
+    dead_code_blocks: int = 512
+    anti_tamper_checks: int = 12
+    payload_layers: int = 4
     string_min_length: int = 1
     max_input_bytes: int = 5 * 1024 * 1024
 

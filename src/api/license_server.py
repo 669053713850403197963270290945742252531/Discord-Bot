@@ -6,6 +6,7 @@ checks, game authorization, and protected script retrieval.
 
 import asyncio
 import base64
+import hashlib
 import json
 import re
 import secrets
@@ -784,6 +785,10 @@ def evaluate_and_load(
     device: Any = "Unknown",
     country_code: Any = "",
     roblox_user_id: Any = None,
+    *,
+    artifact_only: bool = False,
+    apply_rate_limit: bool = True,
+    record_session: bool = False,
 ) -> Dict[str, Any]:
     key = str(key or "").strip()
     hwid = str(hwid or "").strip().lower()
@@ -797,7 +802,7 @@ def evaluate_and_load(
         return {"allowed": False, "reason": "invalid_hwid_format"}
     if not game_id.isdigit():
         return {"allowed": False, "reason": "invalid_game"}
-    if _rate_limited(key, remote):
+    if apply_rate_limit and _rate_limited(key, remote):
         return {"allowed": False, "reason": "rate_limited"}
 
     try:
@@ -863,6 +868,18 @@ def evaluate_and_load(
     except Exception as exc:
         print(f"[License] Game authorization lookup failed: {exc}")
         return {"allowed": False, "reason": "backend_unavailable"}
+
+    # Chunk requests need only repeat the live entitlement checks. The initial
+    # handshake records one normal license session so existing identity and
+    # key-sharing detection still sees protected executions; chunk requests do
+    # not create hundreds of redundant sessions.
+    if artifact_only and not record_session:
+        return {
+            "allowed": True,
+            "reason": "ok",
+            "identifier": str(entry["Identifier"]),
+            "game_id": game_id,
+        }
 
     session_id = None
     if getattr(config, "LICENSE_IDENTITY_CLUSTERING_ENABLED", True):
@@ -940,6 +957,18 @@ def evaluate_and_load(
                             print(f"[License] Failed to record key-sharing suspicion event: {exc}")
         except Exception as exc:
             print(f"[License] Session history/security analysis failed: {exc}")
+
+    if artifact_only:
+        # Do not fetch or execute the configured game's ordinary source here.
+        # The artifact protocol only authorizes access to its separately stored
+        # VM chunks; it does not count a successful script execution.
+        return {
+            "allowed": True,
+            "reason": "ok",
+            "identifier": str(entry["Identifier"]),
+            "game_id": game_id,
+            "session_id": session_id,
+        }
 
     try:
         payload = _run(fetch_game_script(str(game["script_path"])))
@@ -1136,6 +1165,127 @@ def handle_check_request(raw: bytes, remote: str) -> Tuple[int, str, Dict[str, s
     )
     status = 200 if result.get("allowed") else 403
     return status, json.dumps(result), {"Content-Type": "application/json", "Cache-Control": "no-store"}
+
+
+def handle_artifact_session_request(raw: bytes, remote: str) -> Tuple[int, str, Dict[str, str]]:
+    """Authenticate a script_key and establish a short-lived X25519 session."""
+    from api.protected_artifacts import ProtectedArtifactError, start_artifact_session
+
+    headers = {"Content-Type": "application/json", "Cache-Control": "no-store"}
+    if len(raw) > MAX_BODY_BYTES:
+        return 413, json.dumps({"ok": False, "reason": "request_too_large"}), headers
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return 400, json.dumps({"ok": False, "reason": "malformed_request"}), headers
+    if not isinstance(payload, dict):
+        return 400, json.dumps({"ok": False, "reason": "malformed_request"}), headers
+
+    key = str(payload.get("license_key") or "").strip()
+    hwid = str(payload.get("hwid") or "").strip().lower()
+    game_id = str(payload.get("game_id") or "").strip()
+    nonce = str(payload.get("nonce") or "").strip()
+    timestamp = payload.get("timestamp")
+    try:
+        timestamp = int(timestamp)
+    except (TypeError, ValueError):
+        return 400, json.dumps({"ok": False, "reason": "malformed_request"}), headers
+    if (
+        not _valid_key(key)
+        or not is_valid_hwid(hwid)
+        or not game_id.isdigit()
+        or not NONCE_RE.fullmatch(nonce)
+        or not re.fullmatch(r"[0-9a-f]{40}", str(payload.get("artifact_id") or ""))
+        or not re.fullmatch(r"[0-9a-f]{32}", str(payload.get("build_value") or ""))
+        or not re.fullmatch(r"[0-9a-f]{64}", str(payload.get("client_public_key") or ""))
+    ):
+        return 400, json.dumps({"ok": False, "reason": "malformed_request"}), headers
+    if abs(time.time() - timestamp) > MAX_CLOCK_SKEW:
+        return 400, json.dumps({"ok": False, "reason": "stale_timestamp"}), headers
+    if not _consume_challenge(nonce):
+        return 400, json.dumps({"ok": False, "reason": "bad_challenge"}), headers
+
+    authorization = evaluate_and_load(
+        key, hwid, game_id, remote,
+        executor=_safe_log_value(payload.get("executor"), fallback="Unknown", max_length=256),
+        job_id=_safe_log_value(payload.get("job_id"), fallback="Unknown", max_length=128),
+        artifact_only=True,
+        # The artifact endpoint has its own per-build/IP/license limiter. Do not
+        # collide with the normal License Client's 2-second request gate when
+        # both are used by the same script execution.
+        apply_rate_limit=False,
+        record_session=True,
+    )
+    if authorization.get("allowed") is not True:
+        reason = str(authorization.get("reason") or "license_authorization_failed")
+        status = 503 if reason == "backend_unavailable" else 403
+        return status, json.dumps({"ok": False, "reason": reason}), headers
+
+    try:
+        result = start_artifact_session(
+            payload,
+            remote,
+            {
+                "identifier": authorization["identifier"],
+                "key_sha256": hashlib.sha256(key.encode("utf-8")).hexdigest(),
+                "hwid": hwid,
+            },
+        )
+        return 200, json.dumps(result, separators=(",", ":")), headers
+    except ProtectedArtifactError as exc:
+        return exc.status, json.dumps({"ok": False, "reason": exc.reason}), headers
+    except Exception as exc:
+        print(f"[ProtectedArtifact] Session creation failed: {type(exc).__name__}: {exc}")
+        return 503, json.dumps({"ok": False, "reason": "artifact_service_unavailable"}), headers
+
+
+def handle_artifact_chunk_request(raw: bytes, remote: str) -> Tuple[int, str, Dict[str, str]]:
+    """Recheck the current license before returning each encrypted VM chunk."""
+    from api.protected_artifacts import ProtectedArtifactError, fetch_artifact_chunk
+
+    headers = {"Content-Type": "application/json", "Cache-Control": "no-store"}
+    if len(raw) > MAX_BODY_BYTES:
+        return 413, json.dumps({"ok": False, "reason": "request_too_large"}), headers
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return 400, json.dumps({"ok": False, "reason": "malformed_request"}), headers
+    if not isinstance(payload, dict):
+        return 400, json.dumps({"ok": False, "reason": "malformed_request"}), headers
+
+    key = str(payload.get("license_key") or "").strip()
+    hwid = str(payload.get("hwid") or "").strip().lower()
+    game_id = str(payload.get("game_id") or "").strip()
+    if not _valid_key(key) or not is_valid_hwid(hwid) or not game_id.isdigit():
+        return 400, json.dumps({"ok": False, "reason": "malformed_request"}), headers
+
+    authorization = evaluate_and_load(
+        key, hwid, game_id, remote,
+        executor="Protected artifact chunk request",
+        artifact_only=True,
+        apply_rate_limit=False,
+    )
+    if authorization.get("allowed") is not True:
+        reason = str(authorization.get("reason") or "license_authorization_failed")
+        status = 503 if reason == "backend_unavailable" else 403
+        return status, json.dumps({"ok": False, "reason": reason}), headers
+
+    try:
+        result = fetch_artifact_chunk(
+            payload,
+            remote,
+            {
+                "identifier": authorization["identifier"],
+                "key_sha256": hashlib.sha256(key.encode("utf-8")).hexdigest(),
+                "hwid": hwid,
+            },
+        )
+        return 200, json.dumps(result, separators=(",", ":")), headers
+    except ProtectedArtifactError as exc:
+        return exc.status, json.dumps({"ok": False, "reason": exc.reason}), headers
+    except Exception as exc:
+        print(f"[ProtectedArtifact] Chunk delivery failed: {type(exc).__name__}: {exc}")
+        return 503, json.dumps({"ok": False, "reason": "artifact_service_unavailable"}), headers
 
 
 def handle_heartbeat_request(raw: bytes, remote: str) -> Tuple[int, str, Dict[str, str]]:

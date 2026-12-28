@@ -354,7 +354,7 @@ class _Compiler:
         if typ == "update_statement":
             self._compile_update(ctx, node)
             return
-        if typ == "function_declaration":
+        if typ in {"function_declaration", "local_function_declaration"}:
             self._compile_function_declaration(ctx, node)
             return
         if typ == "function_call":
@@ -639,12 +639,33 @@ class _Compiler:
         return names, vararg
 
     def _compile_nested_function(self, node: object, captured_scope: _Scope, *, method_self: bool = False) -> int:
-        params, vararg = self._parameter_names(_field(node, "parameters"))
+        # tree-sitter-luau 1.2 exposes these as `parameters` and `body` fields.
+        # Some grammar/binding combinations do not surface the field lookup
+        # reliably, so retain a direct-child fallback for those named nodes.
+        params_node = _field(node, "parameters")
+        if params_node is None:
+            params_node = next(
+                (child for child in _named_children(node)
+                 if getattr(child, "type", "") == "parameters"),
+                None,
+            )
+        params, vararg = self._parameter_names(params_node)
         if method_self:
             params.insert(0, "self")
+
         body = _field(node, "body")
         if body is None:
-            body = node
+            body = _field(node, "block")
+        if body is None:
+            body = next(
+                (child for child in _named_children(node)
+                 if getattr(child, "type", "") in {"block", "function_block"}),
+                None,
+            )
+        # An empty Luau function may have no body node at all: the grammar's
+        # function-body block is optional.  Do not fall back to `node` here,
+        # because that makes the compiler walk the declaration's name and
+        # `parameters` as if they were executable statements.
         proto = BCProto(params=params, vararg=vararg)
         proto_index = len(self.protos)
         self.protos.append(proto)
@@ -656,7 +677,8 @@ class _Compiler:
                 raise _unsupported("empty function parameter", node)
             scope.names.add(name)
             self.local_bindings += 1
-        self._compile_body(ctx, body)
+        if body is not None:
+            self._compile_body(ctx, body)
         if not proto.code or proto.code[-1].op not in {"RETURN", "RETURN_CALL", "RETURN_VARARG", "RETURN_STACK", "HALT"}:
             proto.code.append(BCInstr("RETURN", 0))
         proto.max_regs = ctx.max_reg
@@ -693,7 +715,10 @@ class _Compiler:
         if name_node is None:
             raise _unsupported("function declaration has no name", node)
         text = _text(node, self.source).lstrip()
-        local_declare = text.startswith("local function")
+        local_declare = (
+            getattr(node, "type", "") == "local_function_declaration"
+            or text.startswith("local function")
+        )
         base, keys, method = self._function_name_parts(name_node)
 
         if not keys and getattr(base, "type", "") == "identifier" and local_declare:

@@ -818,6 +818,24 @@ pre {{ margin: 24px; white-space: pre-wrap; }}
     )
 
 
+@app.route('/obfuscator/session', methods=['POST'])
+def protected_artifact_session():
+    from api.license_server import handle_artifact_session_request
+    status, body, headers = handle_artifact_session_request(
+        request.get_data(cache=False), request.remote_addr or 'unknown'
+    )
+    return Response(body, status=status, headers=headers)
+
+
+@app.route('/obfuscator/chunk', methods=['POST'])
+def protected_artifact_chunk():
+    from api.license_server import handle_artifact_chunk_request
+    status, body, headers = handle_artifact_chunk_request(
+        request.get_data(cache=False), request.remote_addr or 'unknown'
+    )
+    return Response(body, status=status, headers=headers)
+
+
 @app.route('/obfuscator/artifact', methods=['POST'])
 def protected_artifact_fetch():
     from api.protected_artifacts import ProtectedArtifactError, fetch_protected_artifact

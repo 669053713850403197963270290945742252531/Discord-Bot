@@ -18,6 +18,10 @@ local originalGetgenv = getgenv
 local ENV = originalGetgenv()
 local GAME = game
 
+-- Clear any stale API from a previous execution. The authenticated API is
+-- published again only after the server has returned a valid user record.
+ENV._celestial_auth = nil
+
 -- Game scripts can populate this global with asset definitions. The License
 -- Client observes the table after the protected script starts and synchronizes
 -- its declared files into the executor workspace.
@@ -1904,6 +1908,7 @@ end
 if infoOnly then
     -- Capability detection is only required by the protected game-script path.
     -- Keep info-only mode lightweight and do not execute a third-party test suite.
+    ENV._celestial_auth = auth
     print("[Celestial] License authenticated successfully (info-only mode).")
     return auth
 end
@@ -1948,8 +1953,14 @@ if type(chunk) ~= "function" then
     return reject("payload_compile_failed")
 end
 
+-- Publish the authenticated user API before executing the protected game
+-- script so it can populate its own whitelist/user-info UI. The key and the
+-- backing user record remain private to this License Client closure.
+ENV._celestial_auth = auth
+
 local runOk, runError = pcall(chunk)
 if not runOk then
+    ENV._celestial_auth = nil
     warn("[Celestial] Protected script runtime error: " .. tostring(runError))
     return reject("payload_runtime_failed")
 end

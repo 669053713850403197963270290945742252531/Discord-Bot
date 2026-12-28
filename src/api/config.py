@@ -42,13 +42,14 @@ EZ_HOST_API_KEY = _require("EZ_HOST_API_KEY")
 SUPABASE_URL = _require("SUPABASE_URL")
 SUPABASE_SECRET_KEY = _require("SUPABASE_SECRET_KEY")
 SUPABASE_GAME_SCRIPTS_BUCKET = os.getenv("SUPABASE_GAME_SCRIPTS_BUCKET", "game-scripts")
-# Private Storage dedicated to encrypted, universal /obfuscate builds.
+# Private Storage dedicated to encrypted, game-bound /obfuscate builds.
 SUPABASE_PROTECTED_ARTIFACTS_BUCKET = os.getenv(
     "SUPABASE_PROTECTED_ARTIFACTS_BUCKET", "protected-artifacts"
 ).strip()
-# High-entropy, server-only root secret used to derive per-build AES-256 keys.
-# Kept optional at bot startup so deployments can configure it without breaking
-# unrelated commands; /obfuscate reports a setup error until it is configured.
+# High-entropy, server-only root secret used to derive per-build
+# ChaCha20-Poly1305 keys and ephemeral-session material. Kept optional at bot
+# startup so deployments can configure it without breaking unrelated commands;
+# /obfuscate reports a setup error until it is configured.
 CELESTIAL_ARTIFACT_MASTER_KEY = os.getenv("CELESTIAL_ARTIFACT_MASTER_KEY", "").strip()
 
 # Multi-provider expansion (see api/providers/registry.py) -- every key below

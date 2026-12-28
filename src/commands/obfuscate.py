@@ -14,6 +14,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from api import config
+from api.supabase_db import get_game, list_games
 from api.discord_helpers import (
     build_embed,
     has_role,
@@ -58,9 +59,12 @@ def _loader_obfuscation_config():
     """Build a source-transform-only profile for the generated bootstrap.
 
     The loader must execute directly in the target Luau environment, so it is
-    intentionally not virtualized. Local renaming, encrypted string literals,
-    integer-expression rewriting, and comment stripping obscure the endpoint,
-    per-build ID, bearer token, and loader structure without adding a second VM.
+    intentionally not virtualized. The generated loader already randomizes
+    its internal helper identifiers before reaching this stage. The generic
+    AST local-renamer is intentionally disabled here: its current binding
+    resolver can rename parameter declarations without consistently resolving
+    references in generated nested functions, producing nil calls at runtime.
+    String literals and integer expressions remain randomized independently.
     """
     values = {
         field: getattr(DEFAULT_CONFIG, field)
@@ -68,7 +72,7 @@ def _loader_obfuscation_config():
     }
     values.update(
         semantic_safe=False,
-        rename_locals=True,
+        rename_locals=False,
         encrypt_strings=True,
         obfuscate_integer_constants=True,
         scramble_control_flow=False,
@@ -101,14 +105,38 @@ class ObfuscationOptions:
 
 async def _run_obfuscation(
     interaction: discord.Interaction,
+    progress_message: discord.Message,
     *,
     source: str,
     original_filename: str,
+    game_id: str,
+    game_name: str,
     options: ObfuscationOptions,
 ) -> None:
-    """Run the obfuscation pipeline while updating one message in place."""
+    """Run the pipeline and edit a normal bot-authenticated progress message."""
     loop = asyncio.get_running_loop()
     original_name = _safe_stem(original_filename)
+
+    async def report_error(message: str) -> None:
+        error_embed = build_embed(
+            title="❌ Obfuscation Failed",
+            description=message,
+            color=discord.Color.red(),
+            footer="Celestial Obfuscator",
+        )
+        try:
+            await progress_message.edit(content=None, embed=error_embed, attachments=[])
+            return
+        except discord.HTTPException as exc:
+            print(f"/obfuscate error-message edit failed for {original_filename!r}: {exc!r}")
+
+        try:
+            await progress_message.channel.send(
+                embed=error_embed,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as exc:
+            print(f"/obfuscate error-message fallback failed for {original_filename!r}: {exc!r}")
 
     def _progress_step(stage: str, explicit_step: str | None = None) -> str:
         if explicit_step:
@@ -131,6 +159,7 @@ async def _run_obfuscation(
         return stage_steps.get(stage, "3 / 5")
 
     async def update_progress(stage: str, detail: str, *, step: str | None = None) -> None:
+        nonlocal progress_message
         fields = [
             ("📊 Progress", _progress_step(stage, step), True),
             ("📄 Source File", f"`{original_name}`", True),
@@ -141,7 +170,7 @@ async def _run_obfuscation(
             title="🛡️ Obfuscating...",
             description=(
                 f"`{original_name}` is being processed by the **Celestial Luau Obfuscator**.\n\n"
-                "This message will update in place as each major stage completes. The delivered file uses server-backed protection and needs network access at runtime."
+                "Progress and the completed protected file will be delivered through this bot-authenticated message. The file uses server-backed protection and needs network access at runtime."
             ),
             color=discord.Color.blurple(),
             fields=fields,
@@ -156,9 +185,16 @@ async def _run_obfuscation(
             embed.set_author(name="Celestial Security")
         embed.timestamp = discord.utils.utcnow()
         try:
-            await interaction.edit_original_response(content=None, embed=embed)
+            await progress_message.edit(content=None, embed=embed)
         except discord.NotFound:
-            print(f"/obfuscate progress message disappeared while processing {original_filename!r}")
+            print(f"/obfuscate progress message disappeared while processing {original_filename!r}; recreating it")
+            try:
+                progress_message = await progress_message.channel.send(
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException as exc:
+                print(f"/obfuscate progress-message recreation failed for {original_filename!r}: {exc!r}")
         except discord.HTTPException as exc:
             print(f"/obfuscate progress edit failed for {original_filename!r}: {exc!r}")
 
@@ -201,14 +237,24 @@ async def _run_obfuscation(
             progress_callback=pipeline_progress,
         )
     except (LuauSyntaxError, ParserDependencyError, ValueError) as exc:
-        return await edit_or_send_error(interaction, str(exc))
+        return await report_error(str(exc))
     except Exception as exc:
         # Do not leak parser internals or source content into a Discord
         # response, but keep the traceback in the bot process logs.
         print(f"/obfuscate failed for {original_filename!r}: {exc!r}")
-        return await edit_or_send_error(
-            interaction,
-            "Obfuscation failed unexpectedly. Check the bot logs for details.",
+        return await report_error(
+            "Obfuscation failed unexpectedly. Check the bot logs for details."
+        )
+
+    # Protected artifacts must contain genuine custom bytecode. Never package
+    # the legacy source-payload VM as a fallback, even when that would let the
+    # command appear to succeed for an unsupported Luau construct.
+    if result.stats.vm_fallback or result.stats.vm_backend != "Custom Bytecode VM":
+        reason = str(result.stats.vm_fallback_reason or "The custom bytecode compiler was not selected.")
+        print(f"/obfuscate refused source-backed VM fallback for {original_filename!r}: {reason}")
+        return await report_error(
+            "This source uses Luau features that the protected bytecode VM cannot currently compile. "
+            "No weaker source-backed fallback was generated. Simplify or adjust the unsupported construct and try again."
         )
 
     await update_progress(
@@ -221,23 +267,33 @@ async def _run_obfuscation(
     filename = _random_output_name(extension)
     payload_bytes = bytes(result.source)
     if not payload_bytes:
-        return await edit_or_send_error(interaction, "Obfuscation produced an empty output file.")
+        return await report_error("Obfuscation produced an empty output file.")
 
-    # A server-backed loader is intentionally attached instead of embedding the
-    # encrypted program. The actual VM artifact is encrypted under an HKDF-derived
-    # per-build key and stored in a private bucket; no game/license check is used.
+    # The attachment is a small runtime with the VM wrapper. The VM wrapper is
+    # stored as independently authenticated chunks in private storage. Runtime
+    # retrieval uses the existing script_key + HWID license contract and binds
+    # every build to this configured game.
     try:
         endpoint_base = validate_public_endpoint(config.LICENSE_SERVER_BASE_URL)
         await update_progress(
             "Encrypting & storing build",
-            "Encrypting this universal build with a server-derived per-build key and storing it in private Supabase Storage.",
+            f"Encrypting {game_name} build chunks with a server-derived key and storing them in private Supabase Storage.",
             step="4 / 5",
         )
-        artifact = await asyncio.to_thread(create_protected_artifact, payload_bytes)
-        loader_source = render_loader(endpoint_base, artifact["build_id"], artifact["token"])
+        artifact = await asyncio.to_thread(
+            create_protected_artifact,
+            payload_bytes,
+            game_id=game_id,
+        )
+        loader_source = render_loader(
+            endpoint_base,
+            str(artifact["build_id"]),
+            str(artifact["build_value"]),
+            game_id,
+        )
         await update_progress(
             "Obfuscating the bootstrap loader",
-            "Renaming loader locals, encrypting embedded strings, and rewriting numeric constants before attachment.",
+            "Applying randomized string and numeric encoding to the generated loader before attachment.",
             step="5 / 5",
         )
         loader_result = await asyncio.to_thread(
@@ -252,44 +308,38 @@ async def _run_obfuscation(
         # These metadata values must be recoverable at runtime, but should not
         # remain readable as source literals in the Discord attachment.
         expected_hidden_values = (
-            artifact["build_id"].encode("utf-8"),
-            artifact["token"].encode("utf-8"),
-            (endpoint_base.rstrip("/") + "/obfuscator/artifact").encode("utf-8"),
+            str(artifact["build_id"]).encode("utf-8"),
+            str(artifact["build_value"]).encode("utf-8"),
+            (endpoint_base.rstrip("/") + "/obfuscator/session").encode("utf-8"),
+            (endpoint_base.rstrip("/") + "/obfuscator/chunk").encode("utf-8"),
         )
         if any(value and value in output_bytes for value in expected_hidden_values):
             raise ValueError("Loader obfuscation left sensitive bootstrap metadata readable.")
     except ProtectedArtifactError as exc:
         print(f"/obfuscate artifact protection setup failed for {original_filename!r}: {exc.reason}")
         if exc.reason == "public_https_artifact_endpoint_required":
-            return await edit_or_send_error(
-                interaction,
-                "Server-protected downloads require `LICENSE_SERVER_BASE_URL` to be set to the public HTTPS URL of this bot (for example, your Render service URL).",
+            return await report_error(
+                "Server-protected downloads require `LICENSE_SERVER_BASE_URL` to be set to the public HTTPS URL of this bot (for example, your Render service URL)."
             )
         if exc.reason == "artifact_protection_not_configured":
-            return await edit_or_send_error(
-                interaction,
-                "Server-side artifact protection is not configured. Set `CELESTIAL_ARTIFACT_MASTER_KEY` to a high-entropy secret and restart the service.",
+            return await report_error(
+                "Server-side artifact protection is not configured. Set `CELESTIAL_ARTIFACT_MASTER_KEY` to a high-entropy secret and restart the service."
             )
         if exc.reason == "artifact_storage_not_configured":
-            return await edit_or_send_error(
-                interaction,
-                "Protected artifact storage is not configured. Create the private Supabase Storage bucket named by `SUPABASE_PROTECTED_ARTIFACTS_BUCKET` and verify the server's Supabase credentials.",
+            return await report_error(
+                "Protected artifact storage is not configured. Create the private Supabase Storage bucket named by `SUPABASE_PROTECTED_ARTIFACTS_BUCKET` and verify the server's Supabase credentials."
             )
-        return await edit_or_send_error(
-            interaction,
-            "The protected artifact could not be encrypted or saved. Check the bot logs and Supabase Storage configuration.",
+        return await report_error(
+            "The protected artifact could not be encrypted or saved. Check the bot logs and Supabase Storage configuration."
         )
     except Exception as exc:
         print(f"/obfuscate artifact protection/loader generation failed for {original_filename!r}: {exc!r}")
-        return await edit_or_send_error(
-            interaction,
-            "The protected build or its obfuscated loader could not be finalized. Check the bot logs for details and retry the build.",
+        return await report_error(
+            "The protected build or its obfuscated loader could not be finalized. Check the bot logs for details and retry the build."
         )
 
-    # Use a real temporary file rather than a shared BytesIO in the interaction
-    # response. discord.File objects are single-use, and a retry path can
-    # otherwise leave a previously-consumed buffer at EOF and make Discord
-    # receive a 0-byte attachment.
+    # Stage a real temporary file so every Discord retry can create a fresh
+    # discord.File object rather than reusing a consumed buffer.
     temp_path: str | None = None
     try:
         fd, temp_path = tempfile.mkstemp(prefix="celestial-obf-", suffix=extension)
@@ -304,10 +354,7 @@ async def _run_obfuscation(
             except OSError:
                 pass
             temp_path = None
-            return await edit_or_send_error(
-                interaction,
-                "Failed to stage the protected file for upload.",
-            )
+            return await report_error("Failed to stage the protected file for upload.")
     except OSError as exc:
         if temp_path:
             try:
@@ -315,18 +362,13 @@ async def _run_obfuscation(
             except OSError:
                 pass
         print(f"/obfuscate staging failed for {original_filename!r}: {exc!r}")
-        return await edit_or_send_error(
-            interaction,
-            "Failed to prepare the protected file for upload.",
-        )
+        return await report_error("Failed to prepare the protected file for upload.")
 
     await update_progress(
         "Attaching protected loader",
-        f"`{filename}` is obfuscated and staged ({len(output_bytes):,} bytes); it is being added to this message.",
+        f"`{filename}` is obfuscated and staged ({len(output_bytes):,} bytes); it is being attached to this message.",
         step="5 / 5",
     )
-
-    discord_file = discord.File(temp_path, filename=filename)
 
     if options.vm_compression:
         payload_source_bytes = result.stats.vm_compression_source_bytes
@@ -426,7 +468,7 @@ async def _run_obfuscation(
                 f"{loader_result.stats.obfuscated_constants:,} constants rewritten",
                 False,
             ),
-            ("🔐 Server-Side Protection", "AES-256-GCM encrypted storage • HKDF-derived per-build key • token-gated retrieval • no game/license binding", False),
+            ("🔐 Server-Side Protection", f"Ephemeral X25519 • HKDF-SHA256 • ChaCha20-Poly1305 encrypted chunks • per-chunk license/HWID/game revalidation • bound to `{game_name}` (`{game_id}`)", False),
             ("🧠 Source Complexity", f"{result.stats.source_complexity}/100", True),
             ("⚙️ VM Backend", backend_name, True),
             ("🗜️ VM Compression", compression_summary, False),
@@ -476,42 +518,49 @@ async def _run_obfuscation(
     embed.timestamp = discord.utils.utcnow()
 
     try:
-        # Replace the same ephemeral progress message with the finalized
-        # embed + attachment. Discord.py supports adding new files through the
-        # attachments parameter of edit_original_response().
-        await interaction.edit_original_response(
-            content=None,
-            embed=embed,
-            attachments=[discord_file],
-        )
+        # This is a regular bot-authenticated message, not an interaction
+        # webhook response, so delivery is not tied to the interaction token's
+        # 15-minute lifetime.
+        try:
+            message = await progress_message.edit(
+                content=None,
+                embed=embed,
+                attachments=[discord.File(temp_path, filename=filename)],
+            )
+        except (discord.NotFound, discord.HTTPException) as exc:
+            print(
+                f"/obfuscate progress-message upload/edit failed for {filename!r}: {exc!r}; "
+                "trying a new bot-authenticated message"
+            )
+            message = await progress_message.channel.send(
+                embed=embed,
+                file=discord.File(temp_path, filename=filename),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
         # Verify that Discord accepted the expected file size. If it reports
-        # an unexpected 0-byte attachment, retry the edit with a fresh File
-        # object rather than creating a second message.
-        try:
-            message = await interaction.original_response()
-            attachments = getattr(message, "attachments", ())
-        except (discord.NotFound, discord.HTTPException):
-            attachments = ()
-
+        # an unexpected 0-byte attachment, retry with a fresh File object.
+        attachments = getattr(message, "attachments", ())
         if attachments and getattr(attachments[0], "size", len(output_bytes)) == 0:
             print(
                 f"/obfuscate Discord reported a 0-byte attachment for {filename!r}; "
-                f"expected {len(output_bytes):,} bytes; retrying in-place edit once"
+                f"expected {len(output_bytes):,} bytes; retrying once"
             )
-            retry_file = discord.File(temp_path, filename=filename)
-            await interaction.edit_original_response(
-                content=None,
-                embed=embed,
-                attachments=[retry_file],
-            )
-    except discord.NotFound:
-        return
+            try:
+                await message.edit(
+                    content=None,
+                    embed=embed,
+                    attachments=[discord.File(temp_path, filename=filename)],
+                )
+            except discord.HTTPException as exc:
+                print(f"/obfuscate zero-byte attachment retry failed for {filename!r}: {exc!r}")
+                return await report_error(
+                    "Discord did not accept the protected file attachment. Please retry the build."
+                )
     except discord.HTTPException as exc:
-        print(f"/obfuscate upload/edit failed for {filename!r}: {exc!r}")
-        return await edit_or_send_error(
-            interaction,
-            "The protected file could not be uploaded to Discord.",
+        print(f"/obfuscate upload failed for {filename!r}: {exc!r}")
+        return await report_error(
+            "The protected file could not be uploaded to Discord. Please retry the build."
         )
     finally:
         if temp_path:
@@ -527,11 +576,12 @@ class Obfuscate(commands.Cog):
 
     @app_commands.command(
         name="obfuscate",
-        description="Protect a Luau source file with optional VM compression.",
+        description="Protect a Luau source file for a configured Celestial game.",
     )
     @app_commands.guilds(GUILD)
     @app_commands.describe(
         file="Luau source file to obfuscate",
+        game_id="Configured Celestial game that is allowed to execute this build",
         vm_compression="Enable lossless VM payload compression (default: false)",
     )
     @has_role(config.REQUIRED_ROLE_ID)
@@ -540,8 +590,21 @@ class Obfuscate(commands.Cog):
         self,
         interaction: discord.Interaction,
         file: discord.Attachment,
+        game_id: str,
         vm_compression: bool = False,
     ):
+        game_id = str(game_id or "").strip()
+        try:
+            selected_game = await get_game(game_id)
+        except Exception as exc:
+            print(f"/obfuscate game lookup failed for {game_id!r}: {exc!r}")
+            return await send_error(interaction, "The configured game could not be checked. Check the bot logs and try again.")
+        if not selected_game:
+            return await send_error(interaction, "Select a game from the configured Celestial games list.")
+        if not selected_game.get("enabled", True):
+            return await send_error(interaction, "That Celestial game is disabled and cannot receive new protected builds.")
+        game_name = str(selected_game.get("name") or selected_game.get("script_path") or game_id)
+
         filename_lower = file.filename.lower()
         if not filename_lower.endswith((".lua", ".luau", ".txt")):
             return await send_error(interaction, "Upload a `.lua`, `.luau`, or `.txt` file containing valid Luau source.")
@@ -557,7 +620,7 @@ class Obfuscate(commands.Cog):
             title="🛡️ Obfuscating...",
             description=(
                 f"`{_safe_stem(file.filename)}` is being processed by the **Celestial Luau Obfuscator**.\n\n"
-                "The message will update in place as the source is validated, virtualized, and packaged."
+                f"The message will update in place as the source is validated, virtualized, and packaged for **{game_name}**."
             ),
             color=discord.Color.blurple(),
             fields=[
@@ -578,7 +641,10 @@ class Obfuscate(commands.Cog):
         progress_embed.timestamp = discord.utils.utcnow()
 
         try:
-            await interaction.response.send_message(embed=progress_embed, ephemeral=True)
+            await interaction.response.send_message(
+                "Upload received. Live progress and the completed protected file will be sent in a private DM.",
+                ephemeral=True,
+            )
         except (discord.NotFound, discord.HTTPException):
             return
 
@@ -592,15 +658,80 @@ class Obfuscate(commands.Cog):
         except UnicodeDecodeError:
             return await edit_or_send_error(interaction, "The uploaded file is not valid UTF-8 source text.")
 
+        # A standard bot-authenticated message can be edited for as long as
+        # the job runs. Prefer DMs to preserve the ephemeral command's privacy;
+        # if the user blocks DMs, fall back to the invocation channel.
+        try:
+            progress_message = await interaction.user.send(embed=progress_embed)
+        except discord.HTTPException as dm_exc:
+            print(f"/obfuscate could not DM progress to user {interaction.user.id}: {dm_exc!r}")
+            channel = interaction.channel
+            if channel is None or not hasattr(channel, "send"):
+                return await edit_or_send_error(
+                    interaction,
+                    "The bot could not send you a private progress message, and this channel does not support bot messages. No build was started.",
+                )
+            try:
+                progress_message = await channel.send(
+                    embed=progress_embed,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException as channel_exc:
+                print(f"/obfuscate channel progress fallback failed: {channel_exc!r}")
+                return await edit_or_send_error(
+                    interaction,
+                    "The bot could not send a private DM or a progress message in this channel. No build was started.",
+                )
+            try:
+                await interaction.edit_original_response(
+                    content=(
+                        "I couldn't send you a private DM, so progress updates and the "
+                        "completed file will appear in this channel."
+                    ),
+                    embed=None,
+                )
+            except discord.HTTPException:
+                pass
+
         options = ObfuscationOptions(
             vm_compression=bool(vm_compression),
         )
         await _run_obfuscation(
             interaction,
+            progress_message,
             source=source,
             original_filename=file.filename,
+            game_id=game_id,
+            game_name=game_name,
             options=options,
         )
+
+
+    @obfuscate_cmd.autocomplete("game_id")
+    async def game_id_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        try:
+            games = await list_games()
+        except Exception as exc:
+            print(f"/obfuscate game autocomplete failed: {exc!r}")
+            return []
+        query = str(current or "").strip().casefold()
+        choices: list[app_commands.Choice[str]] = []
+        for game in games:
+            game_id = str(game.get("id") or "").strip()
+            if not game_id or not game.get("enabled", True):
+                continue
+            name = str(game.get("name") or game.get("script_path") or game_id)
+            label = f"{name} ({game_id})"
+            if query and query not in label.casefold():
+                continue
+            choices.append(app_commands.Choice(name=label[:100], value=game_id))
+            if len(choices) >= 25:
+                break
+        return choices
 
 
 async def setup(bot: commands.Bot):
