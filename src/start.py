@@ -48,7 +48,7 @@ from discord.ext import commands, tasks
 from discord import app_commands
 from discord.app_commands import errors as app_errors
 
-from api import config
+from api import config, portfolio
 from api.bot_state import BotStateError, fetch_botstate
 from api.discord_helpers import send_error, notify_permission_error, reconcile_dms_enabled, safe_respond, error_embed
 from api.alerts import reconcile_alerts_enabled
@@ -70,6 +70,17 @@ intents.message_content = True
 intents.reactions = True
 intents.members = True
 
+# Only for the profile on the portfolio website (commands/portfolio.py), and
+# only when Discord allows it: a bot that asks for presences without the
+# toggle in the Developer Portal can't connect at all.
+if config.PORTFOLIO_USER_ID:
+    intents.presences = portfolio.presence_intent_allowed(config.DISCORD_TOKEN)
+    if not intents.presences:
+        print(
+            "Portfolio status is off: turn on \"Presence Intent\" in the Discord Developer "
+            "Portal (your app -> Bot -> Privileged Gateway Intents), then restart the bot."
+        )
+
 EXTENSIONS = (
     "commands.info",
     "commands.utility",
@@ -90,6 +101,7 @@ EXTENSIONS = (
     "commands.warnings",
     "commands.url",
     "commands.obfuscate",
+    "commands.portfolio",
 )
 
 # Guards the Supabase bot_state reconciliation block in on_ready() so it only

@@ -1,6 +1,7 @@
 """Small Flask server for keep-alive, website, and licensing endpoints.
 
 - `/` -- plain keep-alive endpoint.
+- `/portfolio/discord` -- the owner's Discord profile, for the portfolio website.
 - `/client` -- serves the public Potassium license loader.
 - `/editwhitelist` -- authorized live JSON editor for the Supabase whitelist.
 - `/whitelist/*` -- public license challenge, check, heartbeat, breach, and
@@ -31,7 +32,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request as URLRequest, urlopen
 
 from flask import Flask, request, jsonify, Response, redirect
-from api import config
+from api import config, portfolio
 
 app = Flask('')
 
@@ -257,6 +258,18 @@ def _authorization_denied_page():
 @app.route('/')
 def home():
     return "Bot is alive!", 200
+
+
+@app.route('/portfolio/discord', methods=['GET'])
+def portfolio_discord():
+    """Read-only, and always the same one user, so there's nothing to authorize."""
+    body = portfolio.current()
+    return Response(
+        body or '{"success":false}',
+        status=200 if body else 503,
+        mimetype='application/json',
+        headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'},
+    )
 
 
 @app.route('/editwhitelist/favicon.png', methods=['GET'])

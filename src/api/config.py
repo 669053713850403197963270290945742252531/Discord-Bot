@@ -121,6 +121,11 @@ ALERTS_CHANNEL_ID = _require_int("REDEEM_ALERTS_CHANNEL_ID")
 # muted independently via /togglealerts whitelist|moderation.
 MODERATION_ALERTS_CHANNEL_ID = _require_int("MODERATION_ALERTS_CHANNEL_ID")
 
+# The user whose Discord profile the portfolio website shows, through
+# GET /portfolio/discord (see api/portfolio.py). Optional: without it, the
+# endpoint has nothing to show and the bot doesn't ask for presences.
+PORTFOLIO_USER_ID = int(os.getenv("PORTFOLIO_USER_ID", "").strip() or 0)
+
 # Timezone-local timestamps such as Activated are displayed in the configured local timezone.
 LOCAL_TZ = ZoneInfo("America/New_York")
 

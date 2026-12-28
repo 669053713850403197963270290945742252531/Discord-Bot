@@ -40,6 +40,7 @@ Discord-Bot/
 │   │   ├── qrcode_gen.py        # /qrcode generate's encoding + Pillow rendering (solid/rainbow, styles) & /qrcode decode's OpenCV scanning
 │   │   ├── discord_helpers.py   # embeds, interaction responders, permission checks, shared Components V2 layouts
 │   │   ├── alerts.py            # staff Alerts channel logging (send_alert/alert_embed)
+│   │   ├── portfolio.py         # the Discord profile given to the portfolio website
 │   │   ├── redirect_resolver.py # /url unshorten's SSRF-guarded live redirect-chain follower
 │   │   ├── ssrf_guard.py        # blocks outbound requests to private/loopback/link-local hosts
 │   │   └── providers/           # third-party URL-shortening/paste/file-hosting API clients -- see "Multi-provider..." below
@@ -74,6 +75,7 @@ Discord-Bot/
 │       ├── warnings.py          # /warnings (add/inspect/clear/delete subcommands) -- durable member warning history
 │       ├── url.py               # /url (shorten/update/unshorten/clear subcommands), /paste, /file -- see "Multi-provider..." below
 │       ├── obfuscate.py         # /obfuscate -- AST-based Luau source protection
+│       ├── portfolio.py         # no commands -- keeps the portfolio website's Discord profile up to date
 │       └── context_menus.py     # the 15 right-click "user" context menu commands
 │   └── obfuscator/               # AST/compiler backend used by /obfuscate
 │       ├── parser.py             # Tree-sitter Luau parser adapter
@@ -95,6 +97,18 @@ Discord-Bot/
 `src`) -- `start.py` puts `src/` on `sys.path` itself, so `from api import
 config` and `from commands.whitelist import WhitelistModal` work the same
 way from any cog without needing `src` to be a package itself.
+
+## Discord profile on the portfolio website
+
+`GET /portfolio/discord` returns one Discord profile as JSON: name, avatar, banner, server tag,
+badge flags, status, and activities. The portfolio website reads it for the card on its About page.
+
+1. In the Discord Developer Portal, open the app, go to **Bot**, and turn on **Presence Intent**.
+2. Set `PORTFOLIO_USER_ID` to your own Discord user ID.
+3. Restart the bot. That user has to be in the `GUILD_ID` server.
+
+Without the first step the bot still starts and prints that the status is off. The endpoint answers
+503 until the profile is loaded.
 
 ## Cipher, encoding, and encryption coverage
 
